@@ -11,8 +11,13 @@ import {
 import { promisify } from 'node:util';
 import { exec } from 'node:child_process';
 const execAsync = promisify(exec);
-import dotenv from 'dotenv';
-dotenv.config({ quiet: true });
+
+// .envがない場合は、実行環境の環境変数をそのまま使う
+try {
+	process.loadEnvFile();
+} catch (err) {
+	if (err.code !== 'ENOENT') throw err;
+}
 
 const client = new Client({
 	intents: [GatewayIntentBits.Guilds],
