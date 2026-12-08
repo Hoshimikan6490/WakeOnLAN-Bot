@@ -112,17 +112,21 @@ client.on('clientReady', async () => {
 			remoteOk = (await pingHost(remoteIpAddress)).ok;
 		}
 
-		client.user.setStatus(
-			remoteOk ? PresenceUpdateStatus.Online : PresenceUpdateStatus.Idle,
-		);
-		client.user.setActivity(
-			remoteOk
-				? `LAN内・リモートの両方でpingに成功しました。`
-				: `LAN内のpingに成功しました。`,
-			{
-				type: ActivityType.Playing,
-			},
-		);
+		// リモート未設定の場合は、LAN内の成功だけで「オンライン」にする
+		let presence = PresenceUpdateStatus.Online;
+		let message = `pingに成功しました。`;
+		if (remoteIpAddress) {
+			if (remoteOk) {
+				message = `LAN内・リモートの両方でpingに成功しました。`;
+			} else {
+				presence = PresenceUpdateStatus.Idle;
+				message = `LAN内のpingに成功しました。`;
+			}
+		}
+		client.user.setStatus(presence);
+		client.user.setActivity(message, {
+			type: ActivityType.Playing,
+		});
 	}, 30000);
 });
 
@@ -209,12 +213,19 @@ client.on('interactionCreate', async (interaction) => {
 						pingHost(ipAddress),
 						remoteIpAddress ? pingHost(remoteIpAddress) : null,
 					]);
-					const format = (label, result) => {
-						if (!result) return `**${label}**：IPアドレスが未設定です。`;
-						if (!result.ok)
-							return `**${label}**：❌ Pingに応答がありません。PCがオフラインになっているか、IPアドレスの設定が誤っています。`;
-						return `**${label}**：✅ 成功\n\`\`\`\n${result.output}\n\`\`\``;
-					};
+					const failureMessage =
+						'Pingに応答がありません。PCがオフラインになっているか、IPアドレスの設定が誤っています。';
+					// リモート未設定の場合は、LAN内の結果だけをそのまま表示する
+					if (!remote) {
+						await interaction.editReply({
+							content: lan.ok ? lan.output : failureMessage,
+						});
+						break;
+					}
+					const format = (label, result) =>
+						result.ok
+							? `**${label}**：✅ 成功\n\`\`\`\n${result.output}\n\`\`\``
+							: `**${label}**：❌ ${failureMessage}`;
 					await interaction.editReply({
 						content: `${format('LAN内', lan)}\n${format('リモート', remote)}`,
 					});
