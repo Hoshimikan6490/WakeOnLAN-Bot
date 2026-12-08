@@ -25,6 +25,26 @@ const ownerID = process.env.ownerID;
 const usageGuildID = process.env.usageGuildID;
 const ipAddress = process.env.ipAddress;
 const macAddress = process.env.macAddress;
+const remoteIpAddress = process.env.remoteIpAddress;
+
+// 定期ping何回につき1回、リモート用IPアドレスにもpingするか
+const REMOTE_PING_EVERY = 5;
+
+//////////////////////////////////////////////////////////////
+// Ping
+async function pingHost(address) {
+	const pingCmd =
+		process.platform === 'win32'
+			? `ping -n 1 ${address}`
+			: `ping -c 1 ${address}`;
+	try {
+		const { stdout, stderr } = await execAsync(pingCmd);
+		const output = stdout.trim();
+		return { ok: !stderr && output !== '', output };
+	} catch (err) {
+		return { ok: false, output: '' };
+	}
+}
 
 //////////////////////////////////////////////////////////////
 // Command definition
@@ -64,34 +84,16 @@ client.on('clientReady', async () => {
 
 	console.log(`Logged in as ${client.user.tag} on ${Date()}!`);
 
+	// 直近のリモートpingの結果（nullは未確認）
+	let remoteOk = null;
+	let remotePingCount = 0;
+
 	setInterval(async () => {
 		// pingの結果を取得して、Botのステータスを更新する
-		const pingCmd =
-			process.platform === 'win32'
-				? `ping -n 1 ${ipAddress}`
-				: `ping -c 1 ${ipAddress}`;
-		try {
-			const { stdout, stderr } = await execAsync(pingCmd);
-			if (!stderr && stdout) {
-				const response = stdout.trim();
-				if (response) {
-					client.user.setStatus(PresenceUpdateStatus.Online);
-					client.user.setActivity(`pingに成功しました。`, {
-						type: ActivityType.Playing,
-					});
-				}
-			} else {
-				// pingに失敗した場合は、Botのステータスを「オフライン」に設定する
-				client.user.setStatus(PresenceUpdateStatus.DoNotDisturb);
-				client.user.setActivity(
-					`Pingに応答がありません。PCがオフラインになっているか、IPアドレスの設定が誤っています。`,
-					{
-						type: ActivityType.Watching,
-					},
-				);
-			}
-		} catch (err) {
-			// pingに失敗した場合は、Botのステータスを「オフライン」に設定する
+		const { ok: lanOk } = await pingHost(ipAddress);
+		if (!lanOk) {
+			// 復帰時にすぐリモートも確認できるように、結果を破棄する
+			remoteOk = null;
 			client.user.setStatus(PresenceUpdateStatus.DoNotDisturb);
 			client.user.setActivity(
 				`Pingに応答がありません。PCがオフラインになっているか、IPアドレスの設定が誤っています。`,
@@ -99,7 +101,28 @@ client.on('clientReady', async () => {
 					type: ActivityType.Watching,
 				},
 			);
+			return;
 		}
+
+		if (
+			remoteIpAddress &&
+			(remoteOk === null || ++remotePingCount >= REMOTE_PING_EVERY)
+		) {
+			remotePingCount = 0;
+			remoteOk = (await pingHost(remoteIpAddress)).ok;
+		}
+
+		client.user.setStatus(
+			remoteOk ? PresenceUpdateStatus.Online : PresenceUpdateStatus.Idle,
+		);
+		client.user.setActivity(
+			remoteOk
+				? `LAN内・リモートの両方でpingに成功しました。`
+				: `LAN内のpingに成功しました。`,
+			{
+				type: ActivityType.Playing,
+			},
+		);
 	}, 30000);
 });
 
@@ -182,31 +205,19 @@ client.on('interactionCreate', async (interaction) => {
 					break;
 				}
 				case 'status': {
-					const pingCmd =
-						process.platform === 'win32'
-							? `ping -n 1 ${ipAddress}`
-							: `ping -c 1 ${ipAddress}`;
-					try {
-						const { stdout, stderr } = await execAsync(pingCmd);
-						if (!stderr && stdout) {
-							const response = stdout.trim();
-							if (response) {
-								await interaction.editReply({
-									content: response,
-								});
-							}
-						} else {
-							await interaction.editReply({
-								content:
-									'PCがオフラインになっているか、IPアドレスの設定が誤っています。',
-							});
-						}
-					} catch (err) {
-						await interaction.editReply({
-							content:
-								'Pingに応答がありません。PCがオフラインになっているか、IPアドレスの設定が誤っています。',
-						});
-					}
+					const [lan, remote] = await Promise.all([
+						pingHost(ipAddress),
+						remoteIpAddress ? pingHost(remoteIpAddress) : null,
+					]);
+					const format = (label, result) => {
+						if (!result) return `**${label}**：IPアドレスが未設定です。`;
+						if (!result.ok)
+							return `**${label}**：❌ Pingに応答がありません。PCがオフラインになっているか、IPアドレスの設定が誤っています。`;
+						return `**${label}**：✅ 成功\n\`\`\`\n${result.output}\n\`\`\``;
+					};
+					await interaction.editReply({
+						content: `${format('LAN内', lan)}\n${format('リモート', remote)}`,
+					});
 					break;
 				}
 				default:
