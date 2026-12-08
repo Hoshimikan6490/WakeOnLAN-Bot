@@ -32,19 +32,39 @@ const REMOTE_PING_EVERY = 5;
 
 //////////////////////////////////////////////////////////////
 // Ping
-async function pingHost(address) {
-	const pingCmd =
-		process.platform === 'win32'
-			? `ping -n 1 ${address}`
-			: `ping -c 1 ${address}`;
+// 日本語版WindowsのpingはShift_JISで出力するため、UTF-8として読めない場合は読み替える
+function decodeOutput(buffer) {
 	try {
-		const { stdout, stderr } = await execAsync(pingCmd);
-		const output = stdout.trim();
-		return { ok: !stderr && output !== '', output };
+		return new TextDecoder('utf-8', { fatal: true }).decode(buffer);
+	} catch {
+		return new TextDecoder('shift_jis').decode(buffer);
+	}
+}
+
+async function pingHost(address) {
+	const isWindows = process.platform === 'win32';
+	const pingCmd = isWindows ? `ping -n 1 ${address}` : `ping -c 1 ${address}`;
+	try {
+		const { stdout, stderr } = await execAsync(pingCmd, {
+			encoding: 'buffer',
+		});
+		const output = decodeOutput(stdout).trim();
+		// Windowsは「宛先ホストに到達できません」でも正常終了するため、
+		// 応答行（IPv4はTTL、IPv6は時間）があるかを確認する
+		const replied = isWindows
+			? /TTL=|(time|時間)\s*[=<]\s*\d+\s*ms/i.test(output)
+			: output !== '';
+		return { ok: stderr.length === 0 && replied, output };
 	} catch (err) {
 		return { ok: false, output: '' };
 	}
 }
+
+// 直近のリモートpingの結果（nullは未確認）
+let remoteOk = null;
+let remotePingCount = 0;
+// PC復帰直後はVPNなどの接続が遅れることがあるため、この回数までは毎回確認する
+let remoteRetryLeft = REMOTE_PING_EVERY;
 
 //////////////////////////////////////////////////////////////
 // Command definition
@@ -84,16 +104,13 @@ client.on('clientReady', async () => {
 
 	console.log(`Logged in as ${client.user.tag} on ${Date()}!`);
 
-	// 直近のリモートpingの結果（nullは未確認）
-	let remoteOk = null;
-	let remotePingCount = 0;
-
 	setInterval(async () => {
 		// pingの結果を取得して、Botのステータスを更新する
 		const { ok: lanOk } = await pingHost(ipAddress);
 		if (!lanOk) {
 			// 復帰時にすぐリモートも確認できるように、結果を破棄する
 			remoteOk = null;
+			remoteRetryLeft = REMOTE_PING_EVERY;
 			client.user.setStatus(PresenceUpdateStatus.DoNotDisturb);
 			client.user.setActivity(
 				`Pingに応答がありません。PCがオフラインになっているか、IPアドレスの設定が誤っています。`,
@@ -106,9 +123,11 @@ client.on('clientReady', async () => {
 
 		if (
 			remoteIpAddress &&
-			(remoteOk === null || ++remotePingCount >= REMOTE_PING_EVERY)
+			((!remoteOk && remoteRetryLeft > 0) ||
+				++remotePingCount >= REMOTE_PING_EVERY)
 		) {
 			remotePingCount = 0;
+			remoteRetryLeft = Math.max(remoteRetryLeft - 1, 0);
 			remoteOk = (await pingHost(remoteIpAddress)).ok;
 		}
 
@@ -150,42 +169,36 @@ client.on('interactionCreate', async (interaction) => {
 		if (interaction.isCommand()) {
 			const { commandName } = interaction;
 
-				await interaction.deferReply({
-					flags: MessageFlags.Ephemeral,
-				});
+			await interaction.deferReply({
+				flags: MessageFlags.Ephemeral,
+			});
 
 			switch (commandName) {
 				case 'wake': {
-					try {
-						const { stdout, stderr } = await execAsync(
-							`wakeonlan -i ${ipAddress} ${macAddress}`,
-						);
-						if (stderr) {
-							await interaction.editReply({
-								content: '❌ UnicastでのPCの起動中にエラーが発生しました。',
-							});
-						}
-
-						const broadcastIPaddress =
-							ipAddress.split('.').slice(0, 3).join('.') + '.255';
-						const { stdout: broadcastStdout, stderr: broadcastStderr } =
-							await execAsync(
-								`wakeonlan -i ${broadcastIPaddress} ${macAddress}`,
+					// 片方が失敗してももう片方は送信し、結果はまとめて返信する
+					const failed = [];
+					const sendMagicPacket = async (label, getAddress) => {
+						try {
+							const { stderr } = await execAsync(
+								`wakeonlan -i ${getAddress()} ${macAddress}`,
 							);
-						if (broadcastStderr) {
-							await interaction.editReply({
-								content: '❌ BroadcastでのPCの起動中にエラーが発生しました。',
-							});
+							if (stderr) failed.push(label);
+						} catch (err) {
+							console.error(err);
+							failed.push(label);
 						}
+					};
+					await sendMagicPacket('Unicast', () => ipAddress);
+					await sendMagicPacket(
+						'Broadcast',
+						() => ipAddress.split('.').slice(0, 3).join('.') + '.255',
+					);
 
-						await interaction.editReply({
-							content: '✅ PCの起動コマンドを送信しました。',
-						});
-					} catch (err) {
-						await interaction.editReply({
-							content: '❌ PCの起動中に何らかのエラーが発生しました。',
-						});
-					}
+					await interaction.editReply({
+						content: failed.length
+							? `❌ ${failed.join('と')}でのPCの起動中にエラーが発生しました。`
+							: '✅ PCの起動コマンドを送信しました。',
+					});
 					break;
 				}
 				case 'ping': {
@@ -200,9 +213,9 @@ client.on('interactionCreate', async (interaction) => {
 					break;
 				}
 				case 'uptime': {
-					const days = Math.round(client.uptime / 1000 / 3600 / 24);
-					const hours = Math.round(client.uptime / 1000 / 3600);
-					const minutes = Math.round(client.uptime / 1000 / 60);
+					const days = Math.floor(client.uptime / 1000 / 3600 / 24);
+					const hours = Math.floor(client.uptime / 1000 / 3600);
+					const minutes = Math.floor(client.uptime / 1000 / 60);
 					await interaction.editReply({
 						content: `起動から \`${days}\` 日 \`${hours % 24}\` 時間 \`${minutes % 60}\` 分経過しています。`,
 					});
@@ -215,6 +228,11 @@ client.on('interactionCreate', async (interaction) => {
 					]);
 					const failureMessage =
 						'Pingに応答がありません。PCがオフラインになっているか、IPアドレスの設定が誤っています。';
+					// 定期pingのステータスにも、今回のリモートの結果を反映する
+					if (remote && lan.ok) {
+						remoteOk = remote.ok;
+						remotePingCount = 0;
+					}
 					// リモート未設定の場合は、LAN内の結果だけをそのまま表示する
 					if (!remote) {
 						await interaction.editReply({
@@ -222,12 +240,16 @@ client.on('interactionCreate', async (interaction) => {
 						});
 						break;
 					}
-					const format = (label, result) =>
+					// LAN内で応答があるのにリモートだけ失敗する場合は、原因を絞って案内する
+					const remoteFailureMessage = lan.ok
+						? 'Pingに応答がありません。VPNなどの接続状態か、リモート用IPアドレスの設定を確認してください。'
+						: failureMessage;
+					const format = (label, result, errorMessage) =>
 						result.ok
 							? `**${label}**：✅ 成功\n\`\`\`\n${result.output}\n\`\`\``
-							: `**${label}**：❌ ${failureMessage}`;
+							: `**${label}**：❌ ${errorMessage}`;
 					await interaction.editReply({
-						content: `${format('LAN内', lan)}\n${format('リモート', remote)}`,
+						content: `${format('LAN内', lan, failureMessage)}\n${format('リモート', remote, remoteFailureMessage)}`,
 					});
 					break;
 				}
